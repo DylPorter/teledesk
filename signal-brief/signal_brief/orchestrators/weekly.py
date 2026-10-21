@@ -8,6 +8,12 @@ Spawns a vault-aware Claude subagent to:
   5. Write Reviews/YYYY-WXX.md
   6. Push chunked summary to Telegram
 
+Plus one deterministic pass in pure Python (no model, report-only): the vault
+bloat audit in `signal_brief/vault_bloat.py`. Its numbers are computed here,
+handed to the agent as already-done context so they reach the Review note, and
+appended as a Telegram bubble + merged into the long-form rationale — never
+edited into the vault.
+
 Usage:
     .venv/bin/python -m signal_brief.orchestrators.weekly
     .venv/bin/python -m signal_brief.orchestrators.weekly --dry-run
@@ -24,8 +30,14 @@ from pathlib import Path
 from signal_brief.config import LINK_HEALTH_SKILL, LOG_DIR, REVIEWS_DIR, assert_required
 from signal_brief.home_refresh import apply_home_refresh
 from signal_brief.render import render_for_telegram
+from signal_brief.schema import DigestSection
 from signal_brief.telegram_client import TelegramPushError, push_messages
 from signal_brief.vault_agent import result_to_digest, run_vault_agent
+from signal_brief.vault_bloat import (
+    render_bloat_for_audit,
+    render_bloat_for_telegram,
+    scan_vault_bloat,
+)
 
 WEEKLY_PROMPT_TEMPLATE = """You are running the weekly review for an Obsidian-style vault (Sunday {today}).
 
@@ -123,6 +135,19 @@ WEEKLY_PROMPT_TEMPLATE = """You are running the weekly review for an Obsidian-st
       include borderline ones, but do not fabricate completions.
    d. **Do NOT delete the `Next / in the picture` backlog** and do NOT touch any
       other Home section. You are only deciding `this_week` + `sweep_to_done`.
+
+**Vault bloat audit — ALREADY COMPUTED by deterministic Python. Do NOT re-scan,
+re-measure, or second-guess it, and do NOT edit, split or shorten any of these
+files — trimming an index line needs a human choice per line:**
+
+```
+{bloat_audit}
+```
+
+Copy that block into the Review note verbatim — it already carries its own
+`## Vault bloat audit` heading. Do NOT produce your own Telegram section for it:
+the Python run appends one automatically after you finish, so a section from you
+would be a duplicate.
 
 **Constraints:**
 - Proactive suggestions, not passive summaries — flag what should change,
@@ -243,10 +268,17 @@ def main() -> int:
 
     log.info("=== weekly review %s (dry_run=%s) ===", week_filename, args.dry_run)
 
+    # Deterministic vault bloat audit — pure Python, read-only, no model call.
+    # Computed BEFORE the agent so the same numbers reach the Review note it
+    # writes (as pasted context) and the bubble appended after it runs.
+    bloat = scan_vault_bloat()
+    bloat_audit = render_bloat_for_audit(bloat)
+
     prompt = WEEKLY_PROMPT_TEMPLATE.format(
         today=today_iso,
         date_range=date_range,
         week_filename=week_filename,
+        bloat_audit=bloat_audit,
     )
 
     if args.dry_run:
@@ -277,6 +309,17 @@ def main() -> int:
         result.rationale = (
             f"{result.rationale}\n\n---\n## Link-health pass\n{lh_result.rationale}"
         ).strip()
+
+    # Vault bloat audit — appended here, in code, not by the model: the numbers
+    # must survive an agent that failed, drifted, or summarised them loosely.
+    # Report-only: nothing below edits a vault file.
+    result.sections.append(DigestSection(
+        title="🧽 Vault bloat audit",
+        body=render_bloat_for_telegram(bloat),
+    ))
+    result.rationale = (
+        f"{result.rationale}\n\n---\n{bloat_audit}"
+    ).strip()
 
     # Home dashboard refresh + Done Log sweep — deterministic, surgical. Driven by
     # the `home_refresh` payload the review agent emitted (never fabricated here).

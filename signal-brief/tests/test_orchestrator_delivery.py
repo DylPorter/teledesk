@@ -297,13 +297,76 @@ def test_weekly_keeps_every_section_and_its_full_text(monkeypatch, pushes, tmp_p
     rc = _run(weekly, ["weekly"], monkeypatch)
     assert rc == 0
     bubbles = sent[0]
-    # headline + every section: the daily keep-list must not touch this product
+    # headline + every section + the appended bloat audit: the daily keep-list
+    # must not touch this product
     assert len(calls) == 2
-    assert len(bubbles) == 1 + len(WEEKLY_SECTIONS)
+    assert len(bubbles) == 1 + len(WEEKLY_SECTIONS) + 1
     joined = "\n".join(bubbles)
     for _title, body in WEEKLY_SECTIONS:
         assert body in joined, f"weekly body truncated: {body!r}"
-    assert "•" not in joined  # not bulletized
+    # Not bulletized. Checked on the agent's own bubbles: the appended vault
+    # bloat bubble is a bullet list BY DESIGN (deterministic render, not the
+    # diet's bulletizer), so including it would prove nothing about the diet.
+    assert "•" not in "\n".join(bubbles[:-1])
+
+
+def test_weekly_appends_the_deterministic_bloat_audit(monkeypatch, pushes, tmp_path):
+    """The bloat numbers come from pure Python, not from the model.
+
+    Three landing spots, all asserted here: the Telegram bubble (appended
+    unconditionally, so it survives even a flaky agent), the long-form
+    `rationale` (the audit-trail text), and the review PROMPT — the block is
+    handed to the agent already computed, which is what puts it in the
+    `Reviews/YYYY-WXX.md` note it writes.
+    """
+    from signal_brief import config
+    from signal_brief.orchestrators import weekly
+    from signal_brief.vault_bloat import MEMORY_BUDGET_BYTES, OVERSIZED_THRESHOLD_BYTES
+
+    index = config.MEMORY_DIR / "MEMORY.md"
+    index.write_bytes(b"# index\n" + b"a" * (MEMORY_BUDGET_BYTES + 500))
+    fat = config.VAULT_ROOT / "Resources/Learning/Research Log.md"
+    fat.parent.mkdir(parents=True, exist_ok=True)
+    fat.write_bytes(b"a" * (OVERSIZED_THRESHOLD_BYTES + 7))
+
+    calls: list[str] = []
+
+    def _agent(prompt):
+        calls.append(prompt)
+        return _vault_result("the week in review",
+                             WEEKLY_SECTIONS if len(calls) == 1 else [])
+
+    monkeypatch.setattr(weekly, "assert_required", lambda: None)
+    monkeypatch.setattr(weekly, "run_vault_agent", _agent)
+    monkeypatch.setattr(weekly, "push_messages",
+                        lambda m: (pushes.append(list(m)), {"sent": list(m), "failed": []})[1])
+
+    digests = []
+    real_render = weekly.render_for_telegram
+    monkeypatch.setattr(
+        weekly, "render_for_telegram",
+        lambda d, **k: (digests.append(d), real_render(d, **k))[1],
+    )
+
+    assert _run(weekly, ["weekly"], monkeypatch) == 0
+
+    bubble = pushes[0][-1]                     # appended last, always present
+    assert "bloat audit" in bubble.lower()
+    assert "Research Log.md" in bubble
+    assert "report-only" in bubble.lower()     # never claims a fix it can't make
+
+    rationale = digests[0].rationale
+    assert "Vault bloat audit" in rationale
+    assert "Research Log.md" in rationale
+
+    prompt = calls[0]
+    assert "Vault bloat audit" in prompt       # computed block handed to the agent
+    assert "Research Log.md" in prompt
+    assert "do not re-scan" in prompt.lower()  # no duplicate, no second opinion
+    assert "## 🧽 Vault bloat audit" in prompt  # the computed block, verbatim
+    assert "Copy that block into the Review note" in prompt
+    # the link-health agent must not get it twice over
+    assert "Vault bloat audit" not in calls[1]
 
 
 # --------------------------------------------------------------------------

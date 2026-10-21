@@ -16,7 +16,11 @@ Lives as a sibling to the [`claude-telegram`](../) bot — they share `.env`
 - An evening vault sweep at 22:00 — inbox processing, orphan-note linking,
   Friction Log pattern surfacing, Teaching Queue re-sort
 - A weekly review on Sunday evening — Friction Log clustering, idea-status
-  audit, graph health, written to `Reviews/YYYY-WXX.md`
+  audit, graph health, written to `Reviews/YYYY-WXX.md`. It also runs a
+  **deterministic vault bloat audit** in pure Python (no model): `MEMORY.md`
+  size vs its 24.4 KB budget, vault notes over 400 KB, and the 5 longest index
+  lines over 200 chars. Report-only by design — it names the bloat, it never
+  trims it (see `signal_brief/vault_bloat.py`)
 - Telegram-first: the human deliverable is the chat bubbles you'll actually
   read on your phone; the vault note is the searchable audit trail
 
@@ -320,6 +324,7 @@ signal-brief/
 │   ├── telegram_client.py          POST to bot's /push endpoint
 │   ├── daily_note.py               vault note upsert
 │   ├── vault_agent.py              shared evening/weekly subagent helper
+│   ├── vault_bloat.py              weekly bloat audit — read-only, no LLM
 │   └── orchestrators/
 │       ├── morning.py
 │       ├── evening.py
