@@ -36,6 +36,8 @@ import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+import yaml
+
 from signal_brief.config import (
     CACHE_DIR,
     CLAUDE_BIN,
@@ -46,7 +48,10 @@ from signal_brief.config import (
     assert_required,
 )
 from signal_brief.daily_note import daily_note_path
-from signal_brief.telegram_client import TelegramPushError, push_messages
+
+# Delivery = Hermes WhatsApp bridge (crewbot/Telegram retired 2026-12-01).
+# Bridge config is read live from ~/.hermes/config.yaml every run so port or
+# chat rotations are picked up without a code change.
 
 log = logging.getLogger("hku_mail")
 
@@ -279,6 +284,75 @@ def classify(items: list[dict]) -> dict:
 # output lanes
 # ---------------------------------------------------------------------------
 
+def _bridge_info() -> tuple[str, str]:
+    """Return (send_url, chat_id) from the live Hermes config."""
+    import os
+    cfg = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")) / "config.yaml"
+    data = yaml.safe_load(cfg.read_text())
+    port, chat = None, None
+
+    def walk(node):
+        nonlocal port, chat
+        if isinstance(node, dict):
+            hc = node.get("home_channel")
+            if isinstance(hc, dict) and hc.get("platform") == "whatsapp":
+                chat = hc.get("chat_id")
+            ex = node.get("extra")
+            if isinstance(ex, dict) and ex.get("bridge_port"):
+                port = port or ex.get("bridge_port")
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+    walk(data)
+    port = port or 3001
+    if not chat:
+        raise RuntimeError("no whatsapp home_channel.chat_id in hermes config")
+    return f"http://127.0.0.1:{port}/send", chat
+
+
+def to_plain(md: str) -> str:
+    """Bubble markdown -> WhatsApp text (keeps *bold* and _italic_, which
+    WhatsApp renders natively; drops code ticks, wikilinks, md links)."""
+    txt = re.sub(r"\[\[([^\]|]+)(\|[^\]]+)?\]\]", r"\1", md)      # wikilinks
+    txt = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 — \2", txt)      # md links
+    txt = re.sub(r"`([^`]*)`", r"\1", txt)                         # inline code
+    txt = re.sub(r"^#{1,4}\s*", "", txt, flags=re.M)               # headers
+    return txt
+
+
+def deliver(bubbles: list[str]) -> bool:
+    """POST bubbles to the WhatsApp bridge /send, one retry each; False if
+    anything failed (the daily note already holds the full record —
+    delivery is fail-soft by design)."""
+    import urllib.error
+    import urllib.request
+    url, chat = _bridge_info()
+    ok = True
+    for i, b in enumerate(bubbles):
+        body = json.dumps({"chatId": chat, "message": to_plain(b)}).encode()
+        sent = False
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(url, data=body,
+                                             headers={"content-type": "application/json"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    resp = json.loads(r.read().decode())
+                if resp.get("success"):
+                    sent = True
+                    log.info("whatsapp bubble %d ok (msgId %s)",
+                             i + 1, str(resp.get("messageId"))[:20])
+                    break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+                log.warning("whatsapp send attempt %d: %s", attempt + 1, e)
+            time.sleep(2)
+        if not sent:
+            ok = False
+        time.sleep(1.5)  # raw endpoint has no chunk-rate guard; be polite
+    return ok
+
+
 def render_telegram(actions: list[dict], day_total: int, llm_note: str) -> list[str]:
     n_act = sum(1 for a in actions if a["verdict"] == "action")
     bubble = [f"📥 HKU mail — {day_total} new, {n_act} need you"
@@ -464,12 +538,8 @@ def main() -> int:
     path = upsert_section(today, note_md)
     log.info("daily note: %s", path)
     if messages:
-        try:
-            r = push_messages(messages)
-            log.info("telegram: sent=%d failed=%d", len(r.get("sent", [])), len(r.get("failed", [])))
-        except TelegramPushError as e:
-            log.error("telegram push failed: %s", e)
-            # Do NOT advance the watermark for the notified set — retry tomorrow.
+        if not deliver(messages):
+            log.error("whatsapp delivery incomplete — daily note holds the full record")
 
     newly_done = [m["id"] for m in processed if m["id"] not in set(leftovers)]
     save_state({**state, "watermark": time.time()}, newly_done)
