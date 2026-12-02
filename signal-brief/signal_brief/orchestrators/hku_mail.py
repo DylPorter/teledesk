@@ -105,6 +105,16 @@ GATE_PATTERNS: dict[str, re.Pattern] = {
 STAFF_DOMAIN = re.compile(r"@([\w.-]+\.)?hku\.hk$", re.I)
 STUDENT_DOMAIN = re.compile(r"@connect\.hku\.hk$", re.I)
 
+# Known daily/periodic BLAST senders: never reach the LLM, never reach the
+# inbox, never reach the phone — they are the exact "same email 30 days a
+# month" pattern Dylan asked not to pay for. Verified senders 2026-12-02.
+BLAST_SENDERS = re.compile(
+    r"(bulkemail@info\.hku\.hk|careers@cedars\.hku\.hk)", re.I)
+
+
+def is_blast(msg: dict) -> bool:
+    return bool(BLAST_SENDERS.search(msg["from"]))
+
 
 def gws(args: list[str]) -> dict:
     """Run gws CLI, strip the keyring banner, parse JSON."""
@@ -138,6 +148,7 @@ def get_meta(msg_id: str) -> dict:
         "snippet": d.get("snippet", "")[:400],
         "internalDate": int(d.get("internalDate", 0)),
         "unread": "UNREAD" in d.get("labelIds", []),
+        "labels": d.get("labelIds", []),
     }
 
 
@@ -161,6 +172,8 @@ def modify(msg_id: str, add: list[str], remove: list[str] | None = None) -> None
 
 def gate(msg: dict) -> list[str]:
     """Return reasons; empty list = churn, skipped free of charge."""
+    if is_blast(msg):
+        return []                     # known blast: free-silent, no tokens ever
     hay = f"{msg['from']}\n{msg['subject']}\n{msg['snippet']}"
     reasons = [name for name, rx in GATE_PATTERNS.items() if rx.search(hay)]
     sender = re.search(r"<?([\w.+-]+@[\w.-]+)>?\s*$", msg["from"])
@@ -174,16 +187,18 @@ def sender_email(msg: dict) -> str:
     return m.group(1) if m else msg["from"]
 
 
-def file_msg(msg: dict, lids: dict, dry: bool) -> None:
+def file_msg(msg: dict, lids: dict, dry: bool, gate_passed: bool = False) -> None:
     """Script-side filing (mirrors the intended Gmail filters; runs every pass
     until gmail.settings.basic is re-granted for live filters)."""
     s = sender_email(msg)
-    if STUDENT_DOMAIN.search(s):
-        add, remove = ["HKU"], ["INBOX"]           # listserv/student churn
+    if is_blast(msg) or STUDENT_DOMAIN.search(s) or "CATEGORY_PROMOTIONS" in msg.get("labels", []):
+        add, remove = ["HKU"], ["INBOX"]           # blasts, churn & Gmail-flagged promos: out of inbox
     elif STAFF_DOMAIN.search(s):
         add, remove = ["HKU", "HKU-Admin"], []     # university staff stays visible
+    elif not gate_passed:
+        add, remove = ["HKU"], ["INBOX"]           # external but no keyword = marketing; hidden
     else:
-        add, remove = ["HKU"], []                  # external→connect, keep visible
+        add, remove = ["HKU"], []                  # external that passed the gate (recruiter replies): visible
     real_add = [lids[n] for n in add if n in lids]
     if not dry and real_add:
         try:
@@ -478,8 +493,8 @@ def main() -> int:
         # internalDate is ms; watermark seconds
         if meta["internalDate"] / 1000.0 <= watermark:
             continue
-        file_msg(meta, lids, args.dry_run)      # label everything filed, matched or not
         reasons = gate(meta)
+        file_msg(meta, lids, args.dry_run, gate_passed=bool(reasons))  # label everything filed
         if not reasons:
             skipped.append(meta)
             continue
