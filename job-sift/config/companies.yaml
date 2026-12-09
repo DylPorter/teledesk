@@ -69,3 +69,10 @@ location_allowlist:
   - remote-friendly, worldwide
   - global remote
   - apac
+  # UK + Singapore lanes added 2026-12-09 (Internship Strategy ruling: big-tech
+  # intern supply outside HK is the real market; UK work rights = citizen direct
+  # or YMS for BN(O)/BOC/BOTC, gov.uk verified; SG = employer-sponsored TEP).
+  # Bare "uk" deliberately NOT a term — substring collisions ("Auckland").
+  - london
+  - united kingdom
+  - singapore
